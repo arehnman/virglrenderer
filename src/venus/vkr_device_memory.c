@@ -50,6 +50,79 @@ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
    return true;
 }
 
+static PFN_vkGetMemoryHostPointerPropertiesEXT
+vkr_device_get_memory_host_pointer_properties(struct vkr_device *dev)
+{
+   if (!dev->physical_device->EXT_external_memory_host)
+      return NULL;
+
+   struct vn_physical_device_proc_table *vk = &dev->physical_device->proc_table;
+   return (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
+      dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
+}
+
+static bool
+vkr_get_host_pointer_properties(struct vkr_device *dev,
+                                const struct vkr_resource *res,
+                                VkExternalMemoryHandleTypeFlagBits *out_handle_type,
+                                VkMemoryHostPointerPropertiesEXT *out_props)
+{
+   const PFN_vkGetMemoryHostPointerPropertiesEXT get_host_ptr_props =
+      vkr_device_get_memory_host_pointer_properties(dev);
+   if (!get_host_ptr_props || !res->u.data)
+      return false;
+
+   const VkExternalMemoryHandleTypeFlagBits handle_types[] = {
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT,
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+   };
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(handle_types); i++) {
+      VkMemoryHostPointerPropertiesEXT props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+      };
+      VkResult ret = get_host_ptr_props(dev->base.handle.device,
+                                        handle_types[i], res->u.data,
+                                        &props);
+      if (ret == VK_SUCCESS) {
+         *out_handle_type = handle_types[i];
+         *out_props = props;
+         return true;
+      }
+
+      vkr_log("host pointer memory props failed ret=%d res_id=%u ptr=%p handle_type=0x%x",
+              ret, res->res_id, res->u.data, handle_types[i]);
+   }
+
+   return false;
+}
+
+static bool
+vkr_get_host_pointer_info_from_resource_info(
+   struct vkr_context *ctx,
+   const VkImportMemoryResourceInfoMESA *res_info,
+   VkExternalMemoryHandleTypeFlagBits handle_type,
+   VkImportMemoryHostPointerInfoEXT *out)
+{
+   struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+   if (!res) {
+      vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+      vkr_context_set_fatal(ctx);
+      return false;
+   }
+
+   if (res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data)
+      return false;
+
+   *out = (VkImportMemoryHostPointerInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+      .pNext = res_info->pNext,
+      .handleType = handle_type,
+      .pHostPointer = res->u.data,
+   };
+   return true;
+}
+
 #if defined(HAVE_LINUX_UDMABUF_H) && defined(HAVE_MEMFD_CREATE)
 #include <fcntl.h>
 #include <linux/udmabuf.h>
@@ -262,17 +335,57 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+   VkImportMemoryHostPointerInfoEXT local_host_ptr_info = { 0 };
+   uint32_t host_ptr_memory_type_bits = 0;
+   VkExternalMemoryHandleTypeFlagBits host_ptr_handle_type = 0;
    VkImportMemoryResourceInfoMESA *res_info = NULL;
    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
    if (prev_of_res_info) {
       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+      if (!res) {
+         vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+         vkr_context_set_fatal(ctx);
          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          return;
       }
 
-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
+      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+         VkMemoryHostPointerPropertiesEXT host_ptr_props = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+         };
+         if (!vkr_get_host_pointer_properties(dev, res, &host_ptr_handle_type,
+                                              &host_ptr_props) ||
+             !vkr_get_host_pointer_info_from_resource_info(ctx, res_info,
+                                                           host_ptr_handle_type,
+                                                           &local_host_ptr_info)) {
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
+
+         if (!(host_ptr_props.memoryTypeBits & (1u << mem_type_index))) {
+            vkr_log("host pointer memory type mismatch res_id=%u type=%u bits=0x%x ptr=%p handle_type=0x%x",
+                    res_info->resourceId, mem_type_index,
+                    host_ptr_props.memoryTypeBits,
+                    local_host_ptr_info.pHostPointer,
+                    host_ptr_handle_type);
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
+
+         host_ptr_memory_type_bits = host_ptr_props.memoryTypeBits;
+         prev_of_res_info->pNext =
+            (const struct VkBaseInStructure *)&local_host_ptr_info;
+      } else {
+         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
+
+         prev_of_res_info->pNext =
+            (const struct VkBaseInStructure *)&local_import_info;
+      }
    }
 
    VkExportMemoryAllocateInfo *export_info =
@@ -412,6 +525,14 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
    if (!mem) {
+      if (local_host_ptr_info.pHostPointer) {
+         vkr_log("host pointer memory import failed ret=%d res_id=%u ptr=%p alloc_size=0x%" PRIx64 " type=%u bits=0x%x handle_type=0x%x",
+                 args->ret, res_info->resourceId,
+                 local_host_ptr_info.pHostPointer,
+                 alloc_info->allocationSize, mem_type_index,
+                 host_ptr_memory_type_bits,
+                 host_ptr_handle_type);
+      }
       if (local_import_info.fd >= 0)
          close(local_import_info.fd);
       if (gbm_bo)
@@ -485,6 +606,32 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
       return;
    }
 
+   vn_replace_vkGetMemoryResourcePropertiesMESA_args_handle(args);
+
+   if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+      VkExternalMemoryHandleTypeFlagBits handle_type = 0;
+      VkMemoryHostPointerPropertiesEXT host_ptr_props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+      };
+      if (!vkr_get_host_pointer_properties(dev, res, &handle_type,
+                                           &host_ptr_props)) {
+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         return;
+      }
+
+      args->pMemoryResourceProperties->memoryTypeBits =
+         host_ptr_props.memoryTypeBits;
+
+      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+         vkr_find_struct(args->pMemoryResourceProperties->pNext,
+                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
+      if (alloc_size_props)
+         alloc_size_props->allocationSize = res->size;
+
+      args->ret = VK_SUCCESS;
+      return;
+   }
+
    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       return;
@@ -497,7 +644,6 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
       .pNext = NULL,
       .memoryTypeBits = 0,
    };
-   vn_replace_vkGetMemoryResourcePropertiesMESA_args_handle(args);
    args->ret =
       vk->GetMemoryFdPropertiesKHR(args->device, handle_type, res->u.fd, &mem_fd_props);
    if (args->ret != VK_SUCCESS)
