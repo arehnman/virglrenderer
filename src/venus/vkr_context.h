@@ -21,6 +21,9 @@
  */
 struct vkr_resource {
    uint32_t res_id;
+   uint32_t refcount;
+   uint32_t owner_ctx_id;
+   uint64_t blob_id;
 
    enum virgl_resource_fd_type fd_type;
 
@@ -85,9 +88,6 @@ struct vkr_context {
    mtx_t object_mutex;
    struct hash_table *object_table;
 
-   mtx_t resource_mutex;
-   struct hash_table *resource_table;
-
    bool cs_fatal_error;
    struct vkr_cs_encoder encoder;
    struct vkr_cs_decoder decoder;
@@ -144,15 +144,8 @@ vkr_context_import_resource(struct vkr_context *ctx,
 void
 vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
 
-static inline struct vkr_resource *
-vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
-{
-   mtx_lock(&ctx->resource_mutex);
-   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
-   mtx_unlock(&ctx->resource_mutex);
-
-   return likely(entry) ? entry->data : NULL;
-}
+struct vkr_resource *
+vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id);
 
 static inline void
 vkr_context_set_fatal(struct vkr_context *ctx)

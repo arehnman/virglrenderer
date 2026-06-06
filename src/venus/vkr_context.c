@@ -35,6 +35,67 @@
 #include "vkr_ring.h"
 #include "vkr_transport.h"
 
+static struct hash_table *vkr_resource_table;
+static mtx_t vkr_resource_mutex;
+static uint32_t vkr_resource_table_ref;
+
+static mtx_t vkr_resource_table_ref_mutex;
+static once_flag vkr_resource_table_ref_mutex_once = ONCE_FLAG_INIT;
+
+static inline void
+vkr_context_free_resource(struct hash_entry *entry);
+
+static void
+vkr_context_init_resource_table_ref_mutex(void)
+{
+   int ret = mtx_init(&vkr_resource_table_ref_mutex, mtx_plain);
+   assert(ret == thrd_success);
+}
+
+static bool
+vkr_context_ref_resource_table(void)
+{
+   call_once(&vkr_resource_table_ref_mutex_once,
+             vkr_context_init_resource_table_ref_mutex);
+
+   mtx_lock(&vkr_resource_table_ref_mutex);
+
+   if (!vkr_resource_table_ref) {
+      if (mtx_init(&vkr_resource_mutex, mtx_plain) != thrd_success) {
+         mtx_unlock(&vkr_resource_table_ref_mutex);
+         return false;
+      }
+
+      vkr_resource_table =
+         _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
+      if (!vkr_resource_table) {
+         mtx_destroy(&vkr_resource_mutex);
+         mtx_unlock(&vkr_resource_table_ref_mutex);
+         return false;
+      }
+   }
+
+   vkr_resource_table_ref++;
+   mtx_unlock(&vkr_resource_table_ref_mutex);
+   return true;
+}
+
+static void
+vkr_context_unref_resource_table(void)
+{
+   call_once(&vkr_resource_table_ref_mutex_once,
+             vkr_context_init_resource_table_ref_mutex);
+
+   mtx_lock(&vkr_resource_table_ref_mutex);
+   assert(vkr_resource_table_ref);
+   if (--vkr_resource_table_ref == 0) {
+      _mesa_hash_table_destroy(vkr_resource_table, vkr_context_free_resource);
+      vkr_resource_table = NULL;
+      mtx_destroy(&vkr_resource_mutex);
+   }
+   mtx_unlock(&vkr_resource_table_ref_mutex);
+}
+
 void
 vkr_context_add_instance(struct vkr_context *ctx,
                          struct vkr_instance *instance,
@@ -197,44 +258,89 @@ vkr_context_free_resource(struct hash_entry *entry)
 }
 
 static inline bool
-vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
+vkr_context_add_resource(UNUSED struct vkr_context *ctx, struct vkr_resource *res)
 {
-   mtx_lock(&ctx->resource_mutex);
-   assert(!_mesa_hash_table_search(ctx->resource_table, &res->res_id));
+   mtx_lock(&vkr_resource_mutex);
+   if (_mesa_hash_table_search(vkr_resource_table, &res->res_id)) {
+      mtx_unlock(&vkr_resource_mutex);
+      return false;
+   }
    struct hash_entry *entry =
-      _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
-   mtx_unlock(&ctx->resource_mutex);
-
+      _mesa_hash_table_insert(vkr_resource_table, &res->res_id, res);
+   mtx_unlock(&vkr_resource_mutex);
    return entry;
 }
 
 static inline void
-vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
+vkr_context_remove_resource(UNUSED struct vkr_context *ctx, uint32_t res_id)
 {
-   mtx_lock(&ctx->resource_mutex);
-   struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   mtx_lock(&vkr_resource_mutex);
+   struct hash_entry *entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
    if (likely(entry)) {
-      vkr_context_free_resource(entry);
-      _mesa_hash_table_remove(ctx->resource_table, entry);
+      struct vkr_resource *res = entry->data;
+      if (res->refcount > 1)
+         res->refcount--;
+      else {
+         _mesa_hash_table_remove(vkr_resource_table, entry);
+         struct hash_entry removed_entry = { .data = res };
+         vkr_context_free_resource(&removed_entry);
+      }
    }
-   mtx_unlock(&ctx->resource_mutex);
+   mtx_unlock(&vkr_resource_mutex);
+}
+
+struct vkr_resource *
+vkr_context_get_resource(UNUSED struct vkr_context *ctx, uint32_t res_id)
+{
+   mtx_lock(&vkr_resource_mutex);
+   const struct hash_entry *entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
+   struct vkr_resource *res = likely(entry) ? entry->data : NULL;
+   mtx_unlock(&vkr_resource_mutex);
+
+   return res;
 }
 
 static bool
 vkr_context_import_resource_internal(struct vkr_context *ctx,
                                      uint32_t res_id,
+                                     uint64_t blob_id,
                                      uint64_t blob_size,
                                      enum virgl_resource_fd_type fd_type,
                                      int fd,
-                                     void *mmap_ptr)
+                                     void *mmap_ptr,
+                                     bool allow_existing)
 {
-   assert(!vkr_context_get_resource(ctx, res_id));
+   /* With the shared Venus resource table, importing an already-known resource
+    * into another context is expected.  Keep the existing object and drop the
+    * duplicate handle/mapping supplied by this import.
+    */
+   mtx_lock(&vkr_resource_mutex);
+   struct hash_entry *existing_entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
+   if (existing_entry) {
+      if (!allow_existing) {
+         mtx_unlock(&vkr_resource_mutex);
+         return false;
+      }
+
+      struct vkr_resource *existing = existing_entry->data;
+      existing->refcount++;
+      mtx_unlock(&vkr_resource_mutex);
+      if (mmap_ptr)
+         munmap(mmap_ptr, blob_size);
+      else if (fd >= 0)
+         close(fd);
+      return true;
+   }
+   mtx_unlock(&vkr_resource_mutex);
 
    struct vkr_resource *res = malloc(sizeof(*res));
    if (!res)
       return false;
 
    res->res_id = res_id;
+   res->refcount = 1;
+   res->owner_ctx_id = ctx->ctx_id;
+   res->blob_id = blob_id;
    res->fd_type = fd_type;
    res->size = blob_size;
 
@@ -259,14 +365,13 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
                                      uint64_t blob_size,
                                      int fd)
 {
-   assert(!vkr_context_get_resource(ctx, res_id));
-
    void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
    if (mmap_ptr == MAP_FAILED)
       return false;
 
-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+   if (!vkr_context_import_resource_internal(ctx, res_id, 0, blob_size,
+                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr,
+                                             true)) {
       munmap(mmap_ptr, blob_size);
       return false;
    }
@@ -280,7 +385,8 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
                                      uint64_t blob_size,
                                      struct virgl_context_blob *out_blob)
 {
-   assert(!vkr_context_get_resource(ctx, res_id));
+   if (vkr_context_get_resource(ctx, res_id))
+      return false;
 
    /* Round up to host page size. The VMM maps this resource with
     * MAP_FIXED which requires page-aligned sizes.
@@ -298,8 +404,9 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
       return false;
    }
 
-   if (!vkr_context_import_resource_internal(ctx, res_id, alloc_size,
-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+   if (!vkr_context_import_resource_internal(ctx, res_id, 0, alloc_size,
+                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr,
+                                             false)) {
       munmap(mmap_ptr, alloc_size);
       close(fd);
       return false;
@@ -322,7 +429,8 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
                                                uint32_t blob_flags,
                                                struct virgl_context_blob *out_blob)
 {
-   assert(!vkr_context_get_resource(ctx, res_id));
+   if (vkr_context_get_resource(ctx, res_id))
+      return false;
 
    struct vkr_device_memory *mem = vkr_context_get_object(ctx, blob_id);
    if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY)
@@ -345,8 +453,8 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
       }
    }
 
-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
-                                             NULL)) {
+   if (!vkr_context_import_resource_internal(ctx, res_id, blob_id, blob_size,
+                                             blob.type, res_fd, NULL, false)) {
       if (res_fd >= 0)
          close(res_fd);
       close(blob.u.fd);
@@ -386,7 +494,8 @@ vkr_context_import_resource(struct vkr_context *ctx,
    if (fd_type == VIRGL_RESOURCE_FD_SHM)
       return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
 
-   return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+   return vkr_context_import_resource_internal(ctx, res_id, 0, size, fd_type, fd, NULL,
+                                               true);
 }
 
 void
@@ -635,9 +744,7 @@ vkr_context_destroy(struct vkr_context *ctx)
 
       vkr_instance_destroy(ctx, ctx->instance, false);
    }
-
-   _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
-   mtx_destroy(&ctx->resource_mutex);
+   vkr_context_unref_resource_table();
 
    _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
    mtx_destroy(&ctx->object_mutex);
@@ -716,12 +823,7 @@ vkr_context_create(uint32_t ctx_id,
    if (!ctx->object_table)
       goto err_ctx_object_table;
 
-   if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
-      goto err_ctx_resource_mutex;
-
-   ctx->resource_table =
-      _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
-   if (!ctx->resource_table)
+   if (!vkr_context_ref_resource_table())
       goto err_ctx_resource_table;
 
    if (vkr_cs_decoder_init(&ctx->decoder, ctx))
@@ -745,10 +847,8 @@ err_ctx_ring_mutex:
 err_cs_encoder_init:
    vkr_cs_decoder_fini(&ctx->decoder);
 err_cs_decoder_init:
-   _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+   vkr_context_unref_resource_table();
 err_ctx_resource_table:
-   mtx_destroy(&ctx->resource_mutex);
-err_ctx_resource_mutex:
    _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
 err_ctx_object_table:
    mtx_destroy(&ctx->object_mutex);

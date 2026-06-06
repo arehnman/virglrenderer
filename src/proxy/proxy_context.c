@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "server/render_protocol.h"
+#include "pipe/p_state.h"
 #include "util/anon_file.h"
 #include "util/bitscan.h"
 
@@ -477,7 +478,19 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
          /* close fd for unexpected fd type from succeeded export */
          if (res_fd_type != VIRGL_RESOURCE_FD_INVALID)
             close(res_fd);
-         proxy_log("exported res %d to unexpected fd_type %d", res_id, res_fd_type);
+         if (res->pipe_resource) {
+            const struct pipe_resource *pres = res->pipe_resource;
+            proxy_log("exported res %d ctx=%u to unexpected fd_type %d original_fd_type %d pipe=%p target=%u format=%u bind=0x%x usage=%u flags=0x%x size=%ux%ux%u array=%u levels=%u samples=%u map_size=%" PRIu64 " map_info=0x%x",
+                      res_id, ctx->base.ctx_id, res_fd_type, res->fd_type,
+                      (void *)pres, pres->target, pres->format, pres->bind,
+                      pres->usage, pres->flags, pres->width0, pres->height0,
+                      pres->depth0, pres->array_size, pres->last_level + 1,
+                      pres->nr_samples, res->map_size, res->map_info);
+         } else {
+            proxy_log("exported res %d ctx=%u to unexpected fd_type %d original_fd_type %d pipe=NULL fd=%d map_size=%" PRIu64 " map_info=0x%x",
+                      res_id, ctx->base.ctx_id, res_fd_type, res->fd_type, res->fd,
+                      res->map_size, res->map_info);
+         }
          return;
       }
 
