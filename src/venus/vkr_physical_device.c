@@ -280,6 +280,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          physical_dev->KHR_external_memory_fd = true;
       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
          physical_dev->EXT_external_memory_dma_buf = true;
+      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+         physical_dev->EXT_external_memory_host = true;
       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
          physical_dev->KHR_external_fence_fd = true;
       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_metal"))
@@ -293,6 +295,10 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
       if (spec_ver) {
          if (props->specVersion > spec_ver)
             props->specVersion = spec_ver;
+         exts[advertised_count++] = exts[i];
+      } else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
+         if (props->specVersion > VK_EXT_EXTERNAL_MEMORY_HOST_SPEC_VERSION)
+            props->specVersion = VK_EXT_EXTERNAL_MEMORY_HOST_SPEC_VERSION;
          exts[advertised_count++] = exts[i];
       }
    }

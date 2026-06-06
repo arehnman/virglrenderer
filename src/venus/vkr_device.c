@@ -62,6 +62,18 @@ vkr_device_create_queues(struct vkr_context *ctx,
    return VK_SUCCESS;
 }
 
+static bool
+vkr_device_create_info_has_extension(const VkDeviceCreateInfo *info,
+                                     const char *name)
+{
+   for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+      if (!strcmp(info->ppEnabledExtensionNames[i], name))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 vkr_device_init_proc_table(struct vkr_device *dev,
                            uint32_t api_version,
@@ -136,6 +148,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    ext_count += physical_dev->KHR_portability_subset;
    ext_count += physical_dev->KHR_external_memory_fd;
    ext_count += physical_dev->EXT_external_memory_dma_buf;
+   const bool add_external_memory_host =
+      physical_dev->EXT_external_memory_host &&
+      !vkr_device_create_info_has_extension(args->pCreateInfo,
+                                            "VK_EXT_external_memory_host");
+   ext_count += add_external_memory_host;
    ext_count += physical_dev->KHR_external_fence_fd;
    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
       exts = malloc(sizeof(*exts) * ext_count);
@@ -158,6 +175,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
          exts[ext_count++] = "VK_KHR_external_memory_fd";
       if (physical_dev->EXT_external_memory_dma_buf)
          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+      if (add_external_memory_host)
+         exts[ext_count++] = "VK_EXT_external_memory_host";
       if (physical_dev->KHR_external_fence_fd)
          exts[ext_count++] = "VK_KHR_external_fence_fd";
 

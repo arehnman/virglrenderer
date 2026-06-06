@@ -23,6 +23,7 @@ struct vkr_physical_device {
 
    bool KHR_external_memory_fd;
    bool EXT_external_memory_dma_buf;
+   bool EXT_external_memory_host;
    bool KHR_portability_subset;
 
    bool KHR_external_fence_fd;
