@@ -44,6 +44,12 @@ static once_flag vkr_resource_table_ref_mutex_once = ONCE_FLAG_INIT;
 
 static inline void
 vkr_context_free_resource(struct hash_entry *entry);
+static inline const char *
+vkr_context_get_name(const struct vkr_context *ctx);
+static bool
+vkr_context_init_resource_table(struct vkr_context *ctx);
+static void
+vkr_context_fini_resource_table(struct vkr_context *ctx);
 
 static void
 vkr_context_init_resource_table_ref_mutex(void)
@@ -258,44 +264,145 @@ vkr_context_free_resource(struct hash_entry *entry)
 }
 
 static inline bool
-vkr_context_add_resource(UNUSED struct vkr_context *ctx, struct vkr_resource *res)
+vkr_context_uses_shared_resource_table(const struct vkr_context *ctx)
 {
-   mtx_lock(&vkr_resource_mutex);
-   if (_mesa_hash_table_search(vkr_resource_table, &res->res_id)) {
-      mtx_unlock(&vkr_resource_mutex);
+   return ctx->global_resource_ids;
+}
+
+static inline mtx_t *
+vkr_context_get_resource_mutex(struct vkr_context *ctx)
+{
+   return vkr_context_uses_shared_resource_table(ctx) ? &vkr_resource_mutex
+                                                      : &ctx->resource_mutex;
+}
+
+static inline struct hash_table *
+vkr_context_get_resource_table(struct vkr_context *ctx)
+{
+   return vkr_context_uses_shared_resource_table(ctx) ? vkr_resource_table
+                                                      : ctx->resource_table;
+}
+
+static bool
+vkr_context_init_resource_table(struct vkr_context *ctx)
+{
+   if (vkr_context_uses_shared_resource_table(ctx))
+      return vkr_context_ref_resource_table();
+
+   if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
+      return false;
+
+   ctx->resource_table =
+      _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
+   if (!ctx->resource_table) {
+      mtx_destroy(&ctx->resource_mutex);
       return false;
    }
-   struct hash_entry *entry =
-      _mesa_hash_table_insert(vkr_resource_table, &res->res_id, res);
-   mtx_unlock(&vkr_resource_mutex);
+
+   return true;
+}
+
+static void
+vkr_context_fini_resource_table(struct vkr_context *ctx)
+{
+   if (vkr_context_uses_shared_resource_table(ctx)) {
+      vkr_context_unref_resource_table();
+      return;
+   }
+
+   _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+   mtx_destroy(&ctx->resource_mutex);
+}
+
+static inline bool
+vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
+{
+   mtx_t *mutex = vkr_context_get_resource_mutex(ctx);
+   struct hash_table *table = vkr_context_get_resource_table(ctx);
+
+   mtx_lock(mutex);
+   if (_mesa_hash_table_search(table, &res->res_id)) {
+      mtx_unlock(mutex);
+      return false;
+   }
+   struct hash_entry *entry = _mesa_hash_table_insert(table, &res->res_id, res);
+   mtx_unlock(mutex);
    return entry;
 }
 
 static inline void
-vkr_context_remove_resource(UNUSED struct vkr_context *ctx, uint32_t res_id)
+vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
 {
-   mtx_lock(&vkr_resource_mutex);
-   struct hash_entry *entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
+   mtx_t *mutex = vkr_context_get_resource_mutex(ctx);
+   struct hash_table *table = vkr_context_get_resource_table(ctx);
+
+   mtx_lock(mutex);
+   struct hash_entry *entry = _mesa_hash_table_search(table, &res_id);
    if (likely(entry)) {
       struct vkr_resource *res = entry->data;
       if (res->refcount > 1)
          res->refcount--;
       else {
-         _mesa_hash_table_remove(vkr_resource_table, entry);
+         _mesa_hash_table_remove(table, entry);
          struct hash_entry removed_entry = { .data = res };
          vkr_context_free_resource(&removed_entry);
       }
    }
-   mtx_unlock(&vkr_resource_mutex);
+   mtx_unlock(mutex);
+}
+
+struct vkr_context_resource_log_state {
+   struct vkr_context *ctx;
+   uint32_t count;
+};
+
+static void
+vkr_context_log_resource_ref(UNUSED const void *key, void *data, void *closure)
+{
+   struct vkr_context_resource_log_state *state = closure;
+   const struct vkr_resource *res = data;
+
+   if (res->owner_ctx_id != state->ctx->ctx_id)
+      return;
+
+   state->count++;
+   vkr_log("context %d (%s) destroyed with resource ref: res_id=%u "
+           "blob_id=%" PRIu64 " refcount=%u fd_type=%d size=%zu",
+           state->ctx->ctx_id, vkr_context_get_name(state->ctx), res->res_id,
+           res->blob_id, res->refcount, res->fd_type, res->size);
+}
+
+static void
+vkr_context_log_resource_refs(struct vkr_context *ctx)
+{
+   struct vkr_context_resource_log_state state = {
+      .ctx = ctx,
+   };
+
+   mtx_t *mutex = vkr_context_get_resource_mutex(ctx);
+   struct hash_table *table = vkr_context_get_resource_table(ctx);
+
+   mtx_lock(mutex);
+   hash_table_call_foreach(table, vkr_context_log_resource_ref, &state);
+   mtx_unlock(mutex);
+
+   if (state.count) {
+      vkr_log("destroyed context %d (%s) with %u owned resource%s still referenced",
+              ctx->ctx_id, vkr_context_get_name(ctx), state.count,
+              state.count == 1 ? "" : "s");
+   }
 }
 
 struct vkr_resource *
-vkr_context_get_resource(UNUSED struct vkr_context *ctx, uint32_t res_id)
+vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
 {
-   mtx_lock(&vkr_resource_mutex);
-   const struct hash_entry *entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
+   mtx_t *mutex = vkr_context_get_resource_mutex(ctx);
+   struct hash_table *table = vkr_context_get_resource_table(ctx);
+
+   mtx_lock(mutex);
+   const struct hash_entry *entry = _mesa_hash_table_search(table, &res_id);
    struct vkr_resource *res = likely(entry) ? entry->data : NULL;
-   mtx_unlock(&vkr_resource_mutex);
+   mtx_unlock(mutex);
 
    return res;
 }
@@ -310,28 +417,31 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
                                      void *mmap_ptr,
                                      bool allow_existing)
 {
-   /* With the shared Venus resource table, importing an already-known resource
-    * into another context is expected.  Keep the existing object and drop the
-    * duplicate handle/mapping supplied by this import.
-    */
-   mtx_lock(&vkr_resource_mutex);
-   struct hash_entry *existing_entry = _mesa_hash_table_search(vkr_resource_table, &res_id);
+   mtx_t *mutex = vkr_context_get_resource_mutex(ctx);
+   struct hash_table *table = vkr_context_get_resource_table(ctx);
+
+   mtx_lock(mutex);
+   struct hash_entry *existing_entry = _mesa_hash_table_search(table, &res_id);
    if (existing_entry) {
       if (!allow_existing) {
-         mtx_unlock(&vkr_resource_mutex);
+         mtx_unlock(mutex);
          return false;
       }
 
+      /* Keep the existing object and drop the duplicate handle/mapping supplied
+       * by this import.  This is expected when a resource is imported after it
+       * is already visible to the context, including via the shared table.
+       */
       struct vkr_resource *existing = existing_entry->data;
       existing->refcount++;
-      mtx_unlock(&vkr_resource_mutex);
+      mtx_unlock(mutex);
       if (mmap_ptr)
          munmap(mmap_ptr, blob_size);
       else if (fd >= 0)
          close(fd);
       return true;
    }
-   mtx_unlock(&vkr_resource_mutex);
+   mtx_unlock(mutex);
 
    struct vkr_resource *res = malloc(sizeof(*res));
    if (!res)
@@ -589,10 +699,13 @@ static inline const char *
 vkr_context_get_name(const struct vkr_context *ctx)
 {
    /* ctx->instance_name is the application name while ctx->debug_name is
-    * usually the guest process name or the hypervisor name.  This never
-    * returns NULL because ctx->debug_name is never NULL.
+    * usually the guest process name or the hypervisor name.
     */
-   return ctx->instance_name ? ctx->instance_name : ctx->debug_name;
+   if (ctx->instance_name && ctx->instance_name[0] != '\0')
+      return ctx->instance_name;
+   if (ctx->debug_name && ctx->debug_name[0] != '\0')
+      return ctx->debug_name;
+   return "unnamed";
 }
 
 static inline void
@@ -738,13 +851,15 @@ vkr_context_destroy(struct vkr_context *ctx)
    if (ctx->ring_monitor.started)
       vkr_context_ring_monitor_fini(ctx);
 
+   vkr_context_log_resource_refs(ctx);
+
    if (ctx->instance) {
       vkr_log("destroying context %d (%s) with a valid instance", ctx->ctx_id,
               vkr_context_get_name(ctx));
 
       vkr_instance_destroy(ctx, ctx->instance, false);
    }
-   vkr_context_unref_resource_table();
+   vkr_context_fini_resource_table(ctx);
 
    _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
    mtx_destroy(&ctx->object_mutex);
@@ -779,6 +894,7 @@ vkr_context_free_object(struct hash_entry *entry)
 
 struct vkr_context *
 vkr_context_create(uint32_t ctx_id,
+                   uint32_t ctx_flags,
                    vkr_renderer_retire_fence_callback_type cb,
                    size_t debug_len,
                    const char *debug_name)
@@ -794,6 +910,8 @@ vkr_context_create(uint32_t ctx_id,
    }
 
    ctx->ctx_id = ctx_id;
+   ctx->global_resource_ids =
+      !!(ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_GLOBAL_RESOURCE_IDS);
    ctx->retire_fence = cb;
    ctx->debug_name = malloc(debug_len + 1);
    if (!ctx->debug_name)
@@ -823,7 +941,7 @@ vkr_context_create(uint32_t ctx_id,
    if (!ctx->object_table)
       goto err_ctx_object_table;
 
-   if (!vkr_context_ref_resource_table())
+   if (!vkr_context_init_resource_table(ctx))
       goto err_ctx_resource_table;
 
    if (vkr_cs_decoder_init(&ctx->decoder, ctx))
@@ -847,7 +965,7 @@ err_ctx_ring_mutex:
 err_cs_encoder_init:
    vkr_cs_decoder_fini(&ctx->decoder);
 err_cs_decoder_init:
-   vkr_context_unref_resource_table();
+   vkr_context_fini_resource_table(ctx);
 err_ctx_resource_table:
    _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
 err_ctx_object_table:

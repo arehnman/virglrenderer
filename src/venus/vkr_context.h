@@ -88,6 +88,11 @@ struct vkr_context {
    mtx_t object_mutex;
    struct hash_table *object_table;
 
+   /* If true, resource ids are unique across contexts and use the global table. */
+   bool global_resource_ids;
+   mtx_t resource_mutex;
+   struct hash_table *resource_table;
+
    bool cs_fatal_error;
    struct vkr_cs_encoder encoder;
    struct vkr_cs_decoder decoder;
@@ -107,6 +112,7 @@ struct vkr_context {
 
 struct vkr_context *
 vkr_context_create(uint32_t ctx_id,
+                   uint32_t ctx_flags,
                    vkr_renderer_retire_fence_callback_type cb,
                    size_t debug_len,
                    const char *debug_name);

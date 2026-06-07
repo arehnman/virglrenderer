@@ -222,8 +222,16 @@ int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
    if (ctx_id == 0)
       return EINVAL;
 
+   const uint32_t supported_flags =
+      VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK |
+      VIRGL_RENDERER_CONTEXT_FLAG_GLOBAL_RESOURCE_IDS;
+
    /* unsupported flags */
-   if (ctx_flags & ~VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK)
+   if (ctx_flags & ~supported_flags)
+      return EINVAL;
+
+   if ((ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_GLOBAL_RESOURCE_IDS) &&
+       capset_id != VIRTGPU_DRM_CAPSET_VENUS)
       return EINVAL;
 
    ctx = virgl_context_lookup(ctx_id);

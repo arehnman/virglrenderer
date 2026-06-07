@@ -108,7 +108,10 @@ vkr_renderer_create_context(uint32_t ctx_id,
    TRACE_FUNC();
 
    assert(ctx_id);
-   assert(!(ctx_flags & ~VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK));
+   const uint32_t supported_flags =
+      VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK |
+      VIRGL_RENDERER_CONTEXT_FLAG_GLOBAL_RESOURCE_IDS;
+   assert(!(ctx_flags & ~supported_flags));
 
    if ((ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK) !=
        VIRTGPU_DRM_CAPSET_VENUS)
@@ -119,7 +122,8 @@ vkr_renderer_create_context(uint32_t ctx_id,
    if (ctx)
       return false;
 
-   ctx = vkr_context_create(ctx_id, vkr_state.cbs->retire_fence, nlen, name);
+   ctx = vkr_context_create(ctx_id, ctx_flags, vkr_state.cbs->retire_fence, nlen,
+                            name);
    if (!ctx)
       return false;
 

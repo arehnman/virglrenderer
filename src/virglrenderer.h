@@ -390,6 +390,8 @@ VIRGL_EXPORT int virgl_renderer_get_poll_fd(void);
 VIRGL_EXPORT int virgl_renderer_execute(void *execute_args, uint32_t execute_size);
 
 #define VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK 0xff
+/* Venus-only: resource ids are globally unique across contexts. */
+#define VIRGL_RENDERER_CONTEXT_FLAG_GLOBAL_RESOURCE_IDS (1u << 8)
 
 VIRGL_EXPORT int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
                                                           uint32_t ctx_flags,
