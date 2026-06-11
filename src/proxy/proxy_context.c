@@ -472,7 +472,7 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
    uint64_t res_size = res->map_size;
    bool close_res_fd = false;
    if (res_fd_type == VIRGL_RESOURCE_FD_INVALID) {
-      /* importable pipe resouce can only export as dma-buf */
+      /* importable pipe resource can only export as dma-buf */
       res_fd_type = virgl_resource_export_fd(res, &res_fd);
       if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF) {
          /* close fd for unexpected fd type from succeeded export */

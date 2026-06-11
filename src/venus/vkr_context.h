@@ -88,7 +88,10 @@ struct vkr_context {
    mtx_t object_mutex;
    struct hash_table *object_table;
 
-   /* If true, resource ids are unique across contexts and use the global table. */
+   /* If true, resource ids are unique across contexts and are also stored in the
+    * global table.  resource_table is always per-context: it stores resources
+    * directly for private ids, and per-context refs for global ids.
+    */
    bool global_resource_ids;
    mtx_t resource_mutex;
    struct hash_table *resource_table;
